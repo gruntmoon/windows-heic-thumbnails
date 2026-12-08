@@ -6,6 +6,9 @@
 
 #include "log.h"
 
+extern void DllAddRef();
+extern void DllRelease();
+
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "Pathcch.lib")
 
@@ -18,6 +21,7 @@ class CHEICThumbProvider : public IInitializeWithStream,
 public:
     CHEICThumbProvider() : _cRef(1), _pStream(NULL)
     {
+        DllAddRef();  // keep the DLL loaded while an instance is alive
     }
 
     virtual ~CHEICThumbProvider()
@@ -27,6 +31,7 @@ public:
             _pStream->Release();
         }
 
+        DllRelease();
     }
 
     // IUnknown
@@ -171,11 +176,27 @@ IFACEMETHODIMP CHEICThumbProvider::GetThumbnail(UINT requested_size, HBITMAP* ph
             }
             else
             {
-                ULONG ulRead = 0;
-                hr = _pStream->Read(ptr, ulSize.LowPart, &ulRead);
+                ULONG ulTotalRead = 0;
+                hr = S_OK;
+                // IStream::Read may return fewer bytes than requested (S_FALSE), so loop until EOF or full
+                while (ulTotalRead < ulSize.LowPart)
+                {
+                    ULONG ulChunk = 0;
+                    hr = _pStream->Read(static_cast<BYTE*>(ptr) + ulTotalRead, ulSize.LowPart - ulTotalRead, &ulChunk);
+                    if (FAILED(hr) || ulChunk == 0)
+                    {
+                        break;
+                    }
+                    ulTotalRead += ulChunk;
+                }
+                // a short read means the size from IStream_Size does not match the stream; do not pass it to libheif
+                if (SUCCEEDED(hr) && ulTotalRead != ulSize.LowPart)
+                {
+                    hr = HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+                }
                 if (FAILED(hr))
                 {
-                    Log_WriteFmt(LOG_ERROR, L"Could not read image stream, IStream::Read(%u) failed: 0x%08x", ulSize.LowPart, hr);
+                    Log_WriteFmt(LOG_ERROR, L"Could not read image stream, IStream::Read(%u) failed: 0x%08x (read %u bytes)", ulSize.LowPart, hr, ulTotalRead);
                 }
                 else
                 {
@@ -185,19 +206,37 @@ IFACEMETHODIMP CHEICThumbProvider::GetThumbnail(UINT requested_size, HBITMAP* ph
                     int input_width = 0;
                     int input_height = 0;
 
-                    Log_WriteFmt(LOG_DEBUG, L"Stream read: %u", ulRead);
+                    Log_WriteFmt(LOG_DEBUG, L"Stream read: %u", ulTotalRead);
 
                     heif_context* ctx = heif_context_alloc();
-                    heif_context_read_from_memory_without_copy(ctx, ptr, ulSize.LowPart, nullptr);
+                    // seeded with the alloc error so a null context never reaches later calls
+                    heif_error err = { heif_error_Memory_allocation_error, heif_suberror_Unspecified, "heif_context_alloc failed" };
+                    if (!ctx)
+                    {
+                        Log_Write(LOG_ERROR, L"Could not allocate HEIF context, heif_context_alloc failed");
+                    }
+                    else
+                    {
+                        // parse errors surface here, before any image handle exists
+                        err = heif_context_read_from_memory_without_copy(ctx, ptr, ulSize.LowPart, nullptr);
+                        if (err.code)
+                        {
+                            Log_WriteFmt(LOG_ERROR, L"Could not parse HEIF file, heif_context_read_from_memory_without_copy failed: %S", err.message);
+                        }
+                    }
 
                     // --- get primary image
                     struct heif_image_handle* image_handle = NULL;
-                    heif_error err = heif_context_get_primary_image_handle(ctx, &image_handle);
-                    if (err.code) 
+                    if (ctx && err.code == 0)
                     {
-                        Log_WriteFmt(LOG_ERROR, L"Could not read HEIF image, heif_context_get_primary_image_handle failed: %S", err.message);
+                        err = heif_context_get_primary_image_handle(ctx, &image_handle);
+                        if (err.code)
+                        {
+                            Log_WriteFmt(LOG_ERROR, L"Could not read HEIF image, heif_context_get_primary_image_handle failed: %S", err.message);
+                        }
                     }
-                    else
+
+                    if (err.code == 0)
                     {
                         input_width = heif_image_handle_get_width(image_handle);
                         input_height = heif_image_handle_get_height(image_handle);
@@ -237,16 +276,26 @@ IFACEMETHODIMP CHEICThumbProvider::GetThumbnail(UINT requested_size, HBITMAP* ph
                     if (image_handle)
                     {
                         struct heif_decoding_options* decode_options = heif_decoding_options_alloc();
-                        decode_options->convert_hdr_to_8bit = true;
-
-                        int bit_depth = 8;
+                        if (decode_options)
+                        {
+                            decode_options->convert_hdr_to_8bit = true;
+                        }
+                        else
+                        {
+                            Log_Write(LOG_ERROR, L"Could not allocate HEIF decoding options, heif_decoding_options_alloc failed");
+                        }
 
                         DWORD tick_decode_start = GetTickCount();
                         Log_WriteFmt(LOG_TRACE, L"Decode setup time: %u ms", tick_decode_start - tick_read_end);
 
                         struct heif_image* image = NULL;
                         err = heif_decode_image(image_handle, &image, heif_colorspace_RGB, heif_chroma_interleaved_RGBA, decode_options);
-                        if (err.code) 
+                        // allocated per call and not owned by the image, so free it once decoding is done
+                        if (decode_options)
+                        {
+                            heif_decoding_options_free(decode_options);
+                        }
+                        if (err.code)
                         {
                             Log_WriteFmt(LOG_ERROR, L"Could not decode HEIF image, heif_decode_image failed: %S", err.message);
                         }
@@ -322,7 +371,10 @@ IFACEMETHODIMP CHEICThumbProvider::GetThumbnail(UINT requested_size, HBITMAP* ph
                         heif_image_handle_release(image_handle);
                     }
 
-                    heif_context_free(ctx);
+                    if (ctx)
+                    {
+                        heif_context_free(ctx);
+                    }
                 }
 
                 LocalFree(ptr);

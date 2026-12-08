@@ -261,7 +261,7 @@ STDAPI DllUnregisterServer()
     const PCWSTR rgpszKeys[] =
     {
         L"Software\\Classes\\CLSID\\" SZ_CLSID_HEICTHUMBHANDLER,
-        L"Software\\Classes\\.heic\\ShellEx\\{e357fccd-a995-4576-b01f-234630154e96}"
+        L"Software\\Classes\\.heic\\ShellEx\\{e357fccd-a995-4576-b01f-234630154e96}",
         L"Software\\Classes\\.heif\\ShellEx\\{e357fccd-a995-4576-b01f-234630154e96}"
     };
 
@@ -274,6 +274,10 @@ STDAPI DllUnregisterServer()
             // If the registry entry has already been deleted, say S_OK.
             hr = S_OK;
         }
+    }
+    if (SUCCEEDED(hr))
+    {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
     }
     return hr;
 }
